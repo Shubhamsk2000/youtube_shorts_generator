@@ -192,7 +192,7 @@ def describe_url(url: str, cfg: Config) -> dict:
         "upload_date": info.get("upload_date"),
         "categories": info.get("categories") or [],
         "chapters": len(info.get("chapters") or []),
-        "description": re.sub(r"\s+", " ", info.get("description") or "").strip()[:280],
+        "description": re.sub(r"\s+", " ", re.sub(r"https?://\S+", "", info.get("description") or "")).strip()[:280],
         "is_live": _live_status(info) == "is_live",
         "is_youtube": info.get("extractor_key", "").lower().startswith("youtube"),
         "suggested_type": guess_video_type(info),
