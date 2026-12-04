@@ -1,12 +1,9 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from "react";
-import { ArrowRight, FileVideo, Link2, Sparkles, Upload, X } from "lucide-react";
-import { Segmented, TextArea } from "@kit/ui";
-import { api, jobHref, uploadVideo, type Focus, type FocusMode } from "../api";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from "react";
+import { ArrowRight, FileVideo, Link2, Upload, X } from "lucide-react";
+import { api, jobHref, uploadVideo, type Focus, type JobOptions } from "../api";
 import { cx, errorText, fmtBytes, fmtEta, navigate } from "../lib";
+import { NewProjectDialog, type NewSource } from "./NewProjectDialog";
 import { Button, ProgressBar } from "./ui";
-
-const FOCUS_MAX = 500;
-const FOCUS_EXAMPLES = ["the funniest fails", "every time they talk about money", "the plane landing and the crash", "his advice on investing"];
 
 const looksLikeVideoUrl = (s: string) =>
   /^https?:\/\/(www\.|m\.)?(youtube\.com\/(watch|shorts|live)|youtu\.be\/)/i.test(s.trim());
@@ -17,12 +14,11 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
   const [error, setError] = useState<string | null>(null);
   const [upload, setUpload] = useState<{ name: string; size: number; loaded: number; t0: number; abort: () => void } | null>(null);
   const [drag, setDrag] = useState(false);
-  const [focusOpen, setFocusOpen] = useState(false);
-  const [focusText, setFocusText] = useState("");
-  const [focusMode, setFocusMode] = useState<FocusMode>("prefer");
+  const [pending, setPending] = useState<NewSource | null>(null);  // the New project dialog is open for this
+  const [startErr, setStartErr] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploading = !!upload;
-  const focus: Focus | null = focusOpen && focusText.trim() ? { text: focusText.trim(), mode: focusMode } : null;
+  const closeDialog = useCallback(() => setPending(null), []);
 
   useEffect(() => {  // closing the tab mid-upload loses it: ask first
     if (!uploading) return;
@@ -31,7 +27,7 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
     return () => window.removeEventListener("beforeunload", warn);
   }, [uploading]);
 
-  async function sendFile(file: File) {
+  function pickFile(file: File) {
     if (busy || upload || blocked) return;
     if (!file.type.startsWith("video/") && !/\.(mkv|mp4|mov|webm|avi|m4v)$/i.test(file.name)) {
       setError("That isn't a video file (mp4, mkv, mov, webm…)");
@@ -42,7 +38,13 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
       return;
     }
     setError(null);
-    const { done, abort } = uploadVideo(file, (loaded) => setUpload((u) => (u ? { ...u, loaded } : u)), focus);
+    setStartErr(null);
+    setPending({ kind: "file", file });
+  }
+
+  async function sendFile(file: File, focus: Focus | null, options: JobOptions) {
+    setPending(null);
+    const { done, abort } = uploadVideo(file, (loaded) => setUpload((u) => (u ? { ...u, loaded } : u)), focus, options);
     setUpload({ name: file.name, size: file.size, loaded: 0, t0: Date.now(), abort });
     try {
       const job = await done;
@@ -57,12 +59,13 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
     e.preventDefault();
     setDrag(false);
     const f = e.dataTransfer.files[0];
-    if (f) sendFile(f);
+    if (f) pickFile(f);
   }
 
-  async function submit(value = url) {
+  /** Check the link, then open the New project dialog for it. */
+  function submit(value = url) {
     const v = value.trim();
-    if (!v || busy) return;
+    if (!v || busy || blocked) return;
     let parsed: URL | null = null;
     try {
       parsed = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`);
@@ -73,21 +76,29 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
       setError("That doesn't look like a link. Paste one like https://youtube.com/watch?v=…");
       return;
     }
-    setBusy(true);
     setError(null);
+    setStartErr(null);
+    setPending({ kind: "url", url: parsed.toString() });
+  }
+
+  async function start(focus: Focus | null, options: JobOptions) {
+    if (!pending) return;
+    if (pending.kind === "file") return sendFile(pending.file, focus, options);
+    setBusy(true);
+    setStartErr(null);
     try {
-      const job = await api.create(parsed.toString(), focus);
+      const job = await api.create(pending.url, focus, options);
       navigate(jobHref(job.id));
     } catch (e) {
-      setError(errorText(e));
+      setStartErr(errorText(e));
       setBusy(false);
     }
   }
 
-  // Fully automatic: pasting a YouTube link starts the job immediately (not while a focus note is being written).
+  // Pasting a YouTube link opens its details right away, to choose how it's cut.
   function onPaste(e: ClipboardEvent<HTMLInputElement>) {
     const pasted = e.clipboardData.getData("text");
-    if (looksLikeVideoUrl(pasted) && !blocked && !focusOpen) {
+    if (looksLikeVideoUrl(pasted) && !blocked) {
       e.preventDefault();
       setUrl(pasted.trim());
       submit(pasted);
@@ -156,22 +167,14 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
           className="h-11 min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-faint"
         />
         <Button type="submit" loading={busy} disabled={!url.trim() || !!blocked} className="h-11 rounded-xl px-5">
-          {busy ? "Fetching" : "Generate"}
+          {busy ? "Starting" : "Generate"}
           {!busy && <ArrowRight className="size-4" />}
         </Button>
       </form>
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-1 text-sm">
         <p className={cx("min-h-5 text-left", error ? "text-err" : "text-faint")}>
-          {error ?? blocked ?? (drag ? "Drop the video to upload it" : focusOpen ? "Press Generate when your note is ready." : "Pasting a link starts processing right away.")}
+          {error ?? blocked ?? (drag ? "Drop the video to upload it" : "Paste a link to see the video and choose how it's cut.")}
         </p>
-        <button
-          type="button"
-          onClick={() => setFocusOpen(!focusOpen)}
-          aria-expanded={focusOpen}
-          className={cx("inline-flex items-center gap-1.5 rounded-lg px-1.5 py-0.5 font-medium transition hover:text-fg", focusOpen ? "text-accent" : "text-muted")}
-        >
-          <Sparkles className="size-3.5" /> {focusOpen ? "Hide focus note" : "Tell the AI what to look for"}
-        </button>
         <button
           type="button"
           onClick={() => fileInput.current?.click()}
@@ -180,30 +183,16 @@ export function UrlForm({ blocked }: { blocked?: string | null }) {
         >
           <Upload className="size-3.5" /> or upload a video file
         </button>
-        {focusOpen && (
-          <div className="fade-in w-full basis-full rounded-xl border border-line bg-surface p-3 text-left shadow-card">
-            <label htmlFor="focus-note" className="mb-1.5 block text-xs font-medium text-muted">
-              What should the shorts be about? <span className="font-normal text-faint">Optional · the AI looks for these moments first</span>
-            </label>
-            <TextArea id="focus-note" value={focusText} onChange={(e) => setFocusText(e.target.value.slice(0, FOCUS_MAX))} rows={2}
-              placeholder={`e.g. ${FOCUS_EXAMPLES.join(", ")}`} />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-              <Segmented<FocusMode> value={focusMode} onChange={setFocusMode} options={[
-                { value: "prefer", label: "These first", hint: "These moments first, plus the video's other strong moments" },
-                { value: "only", label: "Only these", hint: "Just these moments (if nothing matches, you still get the best ones)" },
-              ]} />
-              <span className="font-mono text-[11px] text-faint">{focusText.length}/{FOCUS_MAX}</span>
-            </div>
-          </div>
-        )}
         <input
           ref={fileInput}
           type="file"
           accept="video/*,.mkv"
           className="hidden"
-          onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) sendFile(f); }}
+          onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) pickFile(f); }}
         />
       </div>
+      <NewProjectDialog source={pending} busy={busy} error={startErr}
+        onClose={closeDialog} onStart={start} />
     </div>
   );
 }

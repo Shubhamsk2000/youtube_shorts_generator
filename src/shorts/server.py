@@ -23,7 +23,8 @@ from common import ffmpeg
 from common.paths import DATA_DIR, resolve
 from common.sysinfo import free_disk_gb
 
-from .config import LAYOUT_FILE, Config, load_config, load_job_layout, save_local, with_job_layout
+from .config import (LAYOUT_FILE, LAYOUT_KEYS, VIDEO_TYPES, Config, load_config, load_job_layout, load_job_options, save_local,
+                     with_job_layout)
 from .models import Focus, Selection, Transcript, VideoMeta, load_json, save_json
 from common.progress import Hooks, Reporter
 from .stages import captions, download, reframe, render, select, sources, transcribe
@@ -614,10 +615,40 @@ def _friendly(e: BaseException) -> str:
 
 # ---------------------------------------------------------------- API
 
-class CreateJob(BaseModel):
+VideoType = Literal["gameplay", "talking", "podcast", "other"]
+CLIP_LENGTHS = {"short": (15.0, 35.0), "long": (30.0, 60.0)}  # None = the Settings range
+
+
+class JobOptions(BaseModel):
+    """Chosen in the New project dialog. None everywhere = the Settings defaults (as before the dialog)."""
+    video_type: VideoType | None = None
+    screen_layout: Literal["split", "pip"] | None = None  # gameplay only: how the facecam is shown
+    background: Literal["blur", "tweet"] | None = None
+    clip_length: Literal["short", "long"] | None = None
+    max_clips: int | None = None
+
+
+class CreateJob(JobOptions):
     url: str
     focus: str = ""                                   # optional note: what the AI should look for
     focus_mode: Literal["prefer", "only"] = "prefer"
+
+
+def _options_file(o: JobOptions, cfg: Config) -> dict:
+    """layout.json for a new project. Only a gameplay video gets a facecam layout: on every other kind the
+    facecam detection is off ("track"), so an inset or a graphic is never shown as a cam box."""
+    data: dict[str, Any] = {}
+    if o.video_type:
+        data["video_type"] = o.video_type
+        data["screen_layout"] = (o.screen_layout or (cfg.reframe.screen_layout if cfg.reframe.screen_layout != "track"
+                                                     else "pip")) if o.video_type == "gameplay" else "track"
+    if o.background:
+        data["background"] = o.background
+    if o.clip_length:
+        data["min_clip_s"], data["max_clip_s"] = CLIP_LENGTHS[o.clip_length]
+    if o.max_clips:
+        data["max_clips"] = min(max(int(o.max_clips), 1), 40)
+    return data
 
 
 class FocusBody(BaseModel):
@@ -715,9 +746,10 @@ class LayoutBody(BaseModel):
 def _layout_view(cfg: Config, job_dir: Path) -> dict:
     rc = with_job_layout(cfg, job_dir).reframe
     lo, hi = sorted((rc.split_cam_min, rc.split_cam_max))
+    vt = load_job_options(job_dir).get("video_type")
     return {"screen_layout": rc.screen_layout, "cam_size": lo if abs(hi - lo) < 1e-6 else None,
             "cam_range": [lo, hi], "background": rc.background, "smart_layout": rc.smart_layout,
-            "custom": bool(load_job_layout(job_dir))}
+            "custom": bool(load_job_layout(job_dir)), "video_type": vt if vt in VIDEO_TYPES else None}
 
 
 _load_reviews = exporter.load_reviews
@@ -834,7 +866,8 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
         store.rescan()
         return [view(j) for j in store.all()]
 
-    def start_job(source: str, focus: str = "", focus_mode: str = "prefer") -> JobState:
+    def start_job(source: str, focus: str = "", focus_mode: str = "prefer",
+                  options: JobOptions | None = None) -> JobState:
         """URL or local file -> job (an existing one is resumed instead of duplicated). A focus note is saved
         with it; on an existing finished job a different note picks the moments again."""
         try:
@@ -853,12 +886,18 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
                 worker.submit(ref.id)  # resume: finished stages are cached on disk
             return store.get(ref.id)
         select.save_focus(ref.dir, focus, focus_mode)
+        opts = _options_file(options, cfg) if options else {}
+        if opts:  # the job dir may already hold an earlier, deleted project's files: start from these
+            ref.dir.mkdir(parents=True, exist_ok=True)
+            (ref.dir / LAYOUT_FILE).write_text(json.dumps(opts, indent=1))
         now = _now()
         store.put(JobState(id=ref.id, source=ref.source, title=ref.title, duration=ref.duration,
                            is_youtube=ref.is_youtube, created_at=now, updated_at=now,
                            stages=_fresh_stages()))
         ref.dir.mkdir(parents=True, exist_ok=True)
-        ulog(ref.id, f"Project created from {ref.source}" + (f" · focus: “{focus.strip()[:120]}”" if focus.strip() else ""))
+        ulog(ref.id, f"Project created from {ref.source}"
+             + (f" · {options.video_type} video" if options and options.video_type else "")
+             + (f" · focus: “{focus.strip()[:120]}”" if focus.strip() else ""))
         worker.submit(ref.id)
         return store.get(ref.id)
 
@@ -867,13 +906,33 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
         url = body.url.strip()
         if not download.is_url(url):
             raise HTTPException(422, "Paste a full video URL (https://…)")
-        return view(start_job(url, body.focus, body.focus_mode))
+        return view(start_job(url, body.focus, body.focus_mode, body))
+
+    @router.get("/probe")
+    def probe_url(url: str):
+        """Details of a link for the New project dialog (no media download), and its project if it has one."""
+        url = url.strip()
+        if not download.is_url(url):
+            raise HTTPException(422, "Paste a full video URL (https://…)")
+        try:
+            info = download.describe_url(url, cfg)
+            ref = download.resolve_job(url, cfg)  # cached: same lookup
+        except download.DownloadError as e:
+            raise HTTPException(422, str(e))
+        job = store.get(ref.id)
+        return {**info, "job": view(job) if job else None}
 
     @router.put("/uploads/{name}", response_model=JobView)
     async def upload_video(name: str, request: Request, focus: str = "",
-                           focus_mode: Literal["prefer", "only"] = "prefer"):
+                           focus_mode: Literal["prefer", "only"] = "prefer", video_type: VideoType | None = None,
+                           screen_layout: Literal["split", "pip"] | None = None,
+                           background: Literal["blur", "tweet"] | None = None,
+                           clip_length: Literal["short", "long"] | None = None,
+                           max_clips: int | None = None):
         """The browser streams a local video file as the request body; it is saved to data/shorts/uploads/
         (the job hard-links it, so no second copy on disk) and processed like a downloaded video."""
+        options = JobOptions(video_type=video_type, screen_layout=screen_layout, background=background,
+                             clip_length=clip_length, max_clips=max_clips)
         name = Path(name).name
         suffix = Path(name).suffix.lower()
         if not name or name.startswith(".") or suffix not in UPLOAD_EXTS:
@@ -884,7 +943,7 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
         UPLOADS.mkdir(parents=True, exist_ok=True)
         dst = UPLOADS / name
         if dst.exists() and dst.stat().st_size == size:
-            return view(start_job(str(dst), focus, focus_mode))  # same file again: reuse it (and its job)
+            return view(start_job(str(dst), focus, focus_mode, options))  # same file again: reuse it (and its job)
         n = 2
         while dst.exists():
             dst = UPLOADS / f"{Path(name).stem} ({n}){suffix}"
@@ -904,7 +963,7 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
         except Exception:
             dst.unlink(missing_ok=True)
             raise HTTPException(422, "That file isn't a playable video")
-        return view(await run_in_threadpool(start_job, str(dst), focus, focus_mode))
+        return view(await run_in_threadpool(start_job, str(dst), focus, focus_mode, options))
 
     @router.get("/jobs/{job_id}", response_model=JobView)
     def get_job(job_id: str):
@@ -1095,7 +1154,8 @@ def make_router(runner: SerialRunner, cfg_path: Path | None = None) -> APIRouter
             raise HTTPException(409, "Job is in progress: change the layout when it is done")
         d = cfg.workspace() / job_id
         base = load_config(cfg_path).reframe
-        data = {"screen_layout": body.screen_layout, "background": body.background,
+        keep = {k: v for k, v in load_job_options(d).items() if k not in LAYOUT_KEYS}  # video type, clip length…
+        data = {**keep, "screen_layout": body.screen_layout, "background": body.background,
                 "smart_layout": body.smart_layout}
         if body.cam_size is None:  # auto: back to the shorts.yaml range
             data["split_cam_min"], data["split_cam_max"] = base.split_cam_min, base.split_cam_max

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   Component,
   createContext,
@@ -121,7 +122,8 @@ export function Modal({
     };
   }, [open, onClose]);
   if (!open) return null;
-  return (
+  // on <body>: an ancestor with a transform (e.g. a fade-in) would otherwise trap the fixed overlay inside it
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 backdrop-blur-sm sm:items-center sm:p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div
         ref={ref}
@@ -141,7 +143,8 @@ export function Modal({
         <div className="min-h-0 flex-1 overflow-y-auto p-5">{children}</div>
         {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

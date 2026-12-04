@@ -13,7 +13,7 @@ import re
 import time
 from pathlib import Path
 
-from ..config import Config, SelectCfg
+from ..config import Config, SelectCfg, with_job_select
 from ..models import (AudioSignals, Clip, ClipScores, Focus, Selection, Sentence, Transcript, VideoInfo, VideoMeta,
                       load_json, save_json)
 from common.progress import Reporter
@@ -249,6 +249,7 @@ SIGNAL_NOTE = ("\n🔊 = one of the loudest lines of the video (shouting, a big 
 def run(job_dir: Path, meta: VideoMeta, cfg: Config, *, force: bool = False,
         report: Reporter | None = None) -> tuple[Selection, str]:
     report = report or (lambda fraction=None, message=None: None)
+    cfg = with_job_select(cfg, job_dir)
     out = job_dir / OUT
     focus = load_focus(job_dir)
     if out.exists() and not force:
@@ -373,13 +374,13 @@ def _has_key() -> bool:
 
 # ---------------------------------------------------------------- Gemini
 
-def _context(meta: VideoMeta, info: VideoInfo | None) -> tuple[str, str]:
+def _context(meta: VideoMeta, info: VideoInfo | None, sc: SelectCfg) -> tuple[str, str]:
     channel = f" by {info.channel}" if info and info.channel else ""
-    about = ""
+    about = f"Kind of video: {sc.video_kind}\n" if sc.video_kind else ""
     if info and info.description.strip():
         desc = re.sub(r"https?://\S+", "", info.description).strip()
         desc = re.sub(r"\n{2,}", "\n", desc)[:500]
-        about = f"Video description (for context): {desc}\n"
+        about += f"Video description (for context): {desc}\n"
     return channel, about
 
 
@@ -427,7 +428,7 @@ def _select_llm(t: Transcript, meta: VideoMeta, sc: SelectCfg, cache_dir: Path, 
     from common.llm import generate_json
 
     heat = heat_fn(info, sc)
-    channel, about = _context(meta, info)
+    channel, about = _context(meta, info, sc)
     windows = make_windows(t.sentences, sc.window_min * 60, sc.overlap_min * 60)
     raw: list[dict] = []
     used_model = None
@@ -498,7 +499,7 @@ def _refine(clips: list[Clip], t: Transcript, meta: VideoMeta, info: VideoInfo |
     ss = t.sentences
     by_id = {s.id: i for i, s in enumerate(ss)}
     blocks, cids = candidate_blocks(clips, ss, heat, marks)
-    channel, about = _context(meta, info)
+    channel, about = _context(meta, info, sc)
     prompt = REFINE_PROMPT.format(title=meta.title, channel=channel, about=about,
                                   heat_note=_notes(heat, marks), candidates="\n\n".join(blocks),
                                   min_s=sc.min_clip_s, max_s=sc.max_clip_s, focus_note=_focus_note(focus, refine=True))

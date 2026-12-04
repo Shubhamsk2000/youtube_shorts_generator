@@ -76,6 +76,7 @@ class SelectCfg(_Strict):
     loud_top_fraction: float = 0.12  # share of lines marked "loud" for the picker
     burst_min_s: float = 0.75    # loud non-speech right after a line must last this long to count as a reaction
     heat_bonus: float = 1.5      # score bonus for clips viewers replayed most (0 = off)
+    video_kind: str = ""         # what kind of video this is, told to the AI (set per video, see VIDEO_TYPES)
 
 
 class ReframeCfg(_Strict):
@@ -332,17 +333,33 @@ def migrate_legacy_card(local: Path | None = None) -> bool:
 
 # ---------------------------------------------------------------- per-video layout (Studio's Layout panel)
 
-LAYOUT_FILE = "layout.json"   # workspace/<id>/layout.json: overrides of the reframe keys below, for one video
-LAYOUT_KEYS = ("screen_layout", "split_cam_min", "split_cam_max", "smart_layout", "background")
+LAYOUT_FILE = "layout.json"   # workspace/<id>/layout.json: this video's own settings (the keys below)
+LAYOUT_KEYS = ("screen_layout", "split_cam_min", "split_cam_max", "smart_layout", "background")  # -> reframe
+SELECT_KEYS = ("min_clip_s", "max_clip_s", "max_clips")  # -> select (chosen when the project is created)
+
+# the kind of video, chosen when the project is created. Only "gameplay" looks for a facecam box: on the
+# others an inset, a graphic or a split-screen moment would otherwise be mistaken for one
+VIDEO_TYPES: dict[str, str] = {
+    "gameplay": "a gameplay / screen recording with the creator's facecam in a box",
+    "talking": "a vlog / challenge / entertainment video with people on camera",
+    "podcast": "a podcast or interview: people talking at a table or on a call",
+    "other": "",
+}
 
 
-def load_job_layout(job_dir: Path) -> dict:
+def load_job_options(job_dir: Path) -> dict:
+    """Everything in this video's layout.json (empty when it has none)."""
     try:
         import json
         data = json.loads((job_dir / LAYOUT_FILE).read_text())
     except (FileNotFoundError, ValueError):
         return {}
-    return {k: v for k, v in data.items() if k in LAYOUT_KEYS} if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_job_layout(job_dir: Path) -> dict:
+    data = load_job_options(job_dir)
+    return {k: v for k, v in data.items() if k in LAYOUT_KEYS}
 
 
 def with_job_layout(cfg: Config, job_dir: Path) -> Config:
@@ -352,3 +369,16 @@ def with_job_layout(cfg: Config, job_dir: Path) -> Config:
         return cfg
     rc = ReframeCfg.model_validate({**cfg.reframe.model_dump(), **over})
     return cfg.model_copy(update={"reframe": rc})
+
+
+def with_job_select(cfg: Config, job_dir: Path) -> Config:
+    """cfg with this video's clip length / count and its kind (for the AI) applied."""
+    data = load_job_options(job_dir)
+    over = {k: v for k, v in data.items() if k in SELECT_KEYS}
+    kind = VIDEO_TYPES.get(str(data.get("video_type") or ""), "")
+    if kind:
+        over["video_kind"] = kind
+    if not over:
+        return cfg
+    sc = SelectCfg.model_validate({**cfg.select.model_dump(), **over})
+    return cfg.model_copy(update={"select": sc})

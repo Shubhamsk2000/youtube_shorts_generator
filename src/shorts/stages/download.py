@@ -129,16 +129,80 @@ def _live_elapsed(info: dict, last_s: float = 0) -> float:
     return min(secs, last_s) if last_s and secs else (last_s or secs)
 
 
+_PROBES: dict[str, tuple[float, dict]] = {}
+PROBE_TTL_S = 600.0
+
+
+def probe(url: str, cfg: Config) -> dict:
+    """yt-dlp's info for a URL, without downloading media. Cached for a few minutes: the New project dialog
+    probes a link and starting the job right after reuses it. Raises DownloadError."""
+    url = url.strip()
+    now = time.monotonic()
+    hit = _PROBES.get(url)
+    if hit and now - hit[0] < PROBE_TTL_S:
+        return hit[1]
+    import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL({**_ydl_opts(cfg), "no_warnings": True}) as ydl:
+            info = ydl.extract_info(url, download=False, process=False)
+    except yt_dlp.utils.DownloadError as e:
+        raise DownloadError(_clean_ytdlp_error(e)) from e
+    for k in [k for k, (t, _) in _PROBES.items() if now - t >= PROBE_TTL_S]:
+        _PROBES.pop(k, None)
+    _PROBES[url] = (now, info)
+    return info
+
+
+# words in a title, tags or category that mean "gameplay with a facecam" (a guess the creator confirms)
+_GAME_WORDS = re.compile(
+    r"\b(gameplay|gaming|let'?s play|playthrough|walkthrough|speedrun|minecraft|fortnite|valorant|gta|roblox|"
+    r"warzone|call of duty|apex|league of legends|cs2|csgo|counter[- ]strike|overwatch|elden ring|twitch|"
+    r"stream highlights|vod)\b", re.I)
+_PODCAST_WORDS = re.compile(r"\b(podcast|interview|episode|ep\.? ?\d+|#\d+|conversation with|talks? with)\b", re.I)
+
+
+def guess_video_type(info: dict) -> str:
+    cats = " ".join(info.get("categories") or [])
+    text = " ".join([info.get("title") or "", " ".join((info.get("tags") or [])[:30])])
+    if "Gaming" in cats or _GAME_WORDS.search(text):
+        return "gameplay"
+    if _PODCAST_WORDS.search(text):
+        return "podcast"
+    if cats and any(c in cats for c in ("People & Blogs", "Entertainment", "Comedy", "Travel", "Sports")):
+        return "talking"
+    return "other"
+
+
+def describe_url(url: str, cfg: Config) -> dict:
+    """What the New project dialog shows about a link. Raises DownloadError."""
+    info = probe(url, cfg)
+    if info.get("_type") == "playlist":
+        raise DownloadError("That's a playlist link. Paste a single video URL.")
+    _reject_upcoming(info)
+    thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
+    best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0), default=None)
+    return {
+        "id": info.get("id"),
+        "title": info.get("title") or info.get("id") or url,
+        "channel": info.get("channel") or info.get("uploader") or "",
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail") or (best or {}).get("url"),
+        "view_count": info.get("view_count"),
+        "upload_date": info.get("upload_date"),
+        "categories": info.get("categories") or [],
+        "chapters": len(info.get("chapters") or []),
+        "description": re.sub(r"\s+", " ", re.sub(r"https?://\S+", "", info.get("description") or "")).strip()[:280],
+        "is_live": _live_status(info) == "is_live",
+        "is_youtube": info.get("extractor_key", "").lower().startswith("youtube"),
+        "suggested_type": guess_video_type(info),
+    }
+
+
 def resolve_job(source: str, cfg: Config) -> JobRef:
     """Identify the job (id, title) without downloading media. Raises DownloadError."""
     if is_url(source):
-        import yt_dlp
-
-        try:
-            with yt_dlp.YoutubeDL({**_ydl_opts(cfg), "no_warnings": True}) as ydl:
-                info = ydl.extract_info(source, download=False, process=False)
-        except yt_dlp.utils.DownloadError as e:
-            raise DownloadError(_clean_ytdlp_error(e)) from e
+        info = probe(source, cfg)
         if info.get("_type") == "playlist":
             raise DownloadError("That's a playlist link. Paste a single video URL.")
         _reject_upcoming(info)
