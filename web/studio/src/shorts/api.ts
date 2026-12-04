@@ -28,6 +28,37 @@ export interface JobStats {
 
 export type FocusMode = "prefer" | "only";
 
+/** What kind of video it is (chosen in the New project dialog). Only gameplay gets a facecam layout. */
+export type VideoType = "gameplay" | "talking" | "podcast" | "other";
+export type ClipLength = "short" | "long";
+
+/** Choices from the New project dialog (undefined = the Settings default). */
+export interface JobOptions {
+  video_type?: VideoType;
+  screen_layout?: "split" | "pip";
+  background?: Background;
+  clip_length?: ClipLength;
+  max_clips?: number;
+}
+
+/** What a pasted link is, before anything is downloaded. */
+export interface Probe {
+  id: string;
+  title: string;
+  channel: string;
+  duration: number | null;
+  thumbnail: string | null;
+  view_count: number | null;
+  upload_date: string | null; // YYYYMMDD
+  categories: string[];
+  chapters: number;
+  description: string;
+  is_live: boolean;
+  is_youtube: boolean;
+  suggested_type: VideoType;
+  job: Job | null; // already a project
+}
+
 /** The creator's note: what the AI should look for. */
 export interface Focus {
   text: string;
@@ -259,6 +290,7 @@ export interface Layout {
   background: Background;
   smart_layout: boolean;
   custom: boolean; // this video has its own layout (else the defaults)
+  video_type: VideoType | null; // chosen when the project was created (null = older project)
 }
 
 export interface SettingField {
@@ -305,8 +337,12 @@ export const api = {
   jobs: () => request<Job[]>(`${S}/jobs`),
   job: (id: string) => request<Job>(J(id)),
   log: (id: string, after = -1) => request<LogPage>(`${J(id)}/log?after=${after}`),
-  create: (url: string, focus?: Focus | null) =>
-    request<Job>(`${S}/jobs`, { ...json("POST", { url, focus: focus?.text ?? "", focus_mode: focus?.mode ?? "prefer" }), timeoutMs: 90000 }),
+  probe: (url: string) => request<Probe>(`${S}/probe?url=${encodeURIComponent(url)}`, { timeoutMs: 90000 }),
+  create: (url: string, focus?: Focus | null, options?: JobOptions) =>
+    request<Job>(`${S}/jobs`, {
+      ...json("POST", { url, focus: focus?.text ?? "", focus_mode: focus?.mode ?? "prefer", ...options }),
+      timeoutMs: 90000,
+    }),
   setFocus: (id: string, text: string, mode: FocusMode, repick = true) =>
     request<Job>(`${J(id)}/focus`, json("PUT", { text, mode, repick })),
   retry: (id: string) => request<Job>(`${J(id)}/retry`, json("POST")),
@@ -374,10 +410,17 @@ export function uploadVideo(
   file: File,
   onProgress: (loaded: number, total: number) => void,
   focus?: Focus | null,
+  options?: JobOptions,
 ): { done: Promise<Job>; abort: () => void } {
   const xhr = new XMLHttpRequest();
   const done = new Promise<Job>((resolve, reject) => {
-    const q = focus?.text.trim() ? `?focus=${encodeURIComponent(focus.text.trim())}&focus_mode=${focus.mode}` : "";
+    const params = new URLSearchParams();
+    if (focus?.text.trim()) {
+      params.set("focus", focus.text.trim());
+      params.set("focus_mode", focus.mode);
+    }
+    for (const [k, v] of Object.entries(options ?? {})) if (v !== undefined && v !== null) params.set(k, String(v));
+    const q = params.toString() ? `?${params}` : "";
     xhr.open("PUT", `${S}/uploads/${encodeURIComponent(file.name)}${q}`);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded, e.total);
     xhr.onload = () => {
